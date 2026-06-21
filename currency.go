@@ -5,27 +5,46 @@ import (
 	"strings"
 )
 
-// CurrencyCode represents an ISO currency code.
+// CurrencyCode represents an ISO 4217 currency code.
 type CurrencyCode byte
 
 // String returns string representation of the code.
-func (c CurrencyCode) String() string { return currencyCodesDetails[c].Code }
+func (c CurrencyCode) String() string { return currencyDetailsByCode[c].Code }
 
 // Name returns a currency name.
-func (c CurrencyCode) Name() string { return currencyCodesDetails[c].Name }
+func (c CurrencyCode) Name() string { return currencyDetailsByCode[c].Name }
 
 // Number returns a currency number related to the CurrencyCode.
-func (c CurrencyCode) Number() string { return currencyCodesDetails[c].Number }
+func (c CurrencyCode) Number() string { return currencyDetailsByCode[c].Number }
 
-// Flag returns an emoji flag for the country code.
-func (c CurrencyCode) Flag() string { return currencyCodesDetails[c].Flag }
+// Flag returns an emoji flag for the currency code.
+func (c CurrencyCode) Flag() string { return currencyDetailsByCode[c].Flag }
+
+// Decimals returns the number of minor unit digits used by the currency
+// (e.g. 2 for USD, 0 for JPY, 3 for BHD).
+func (c CurrencyCode) Decimals() int { return currencyDetailsByCode[c].Decimals }
+
+// Details returns the full CurrencyCodeDetails associated with the code.
+// For an invalid code the zero value is returned.
+func (c CurrencyCode) Details() CurrencyCodeDetails { return currencyDetailsByCode[c] }
+
+// IsValid reports whether the code refers to a known ISO 4217 currency.
+func (c CurrencyCode) IsValid() bool { return currencyDetailsByCode[c].Code != "" }
 
 func (c *CurrencyCode) UnmarshalJSON(b []byte) error {
 	if len(b) == 0 {
 		return ErrUnmarshalJSON
 	}
 
-	code, ok := stringToCurrencyCode[string(b)]
+	// Strip the surrounding quotes of a JSON string so that the value
+	// produced by MarshalJSON can be unmarshalled back (round-trip),
+	// while still accepting a bare, unquoted code.
+	s := string(b)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+
+	code, ok := stringToCurrencyCode[s]
 	if !ok {
 		return ErrUnmarshalJSON
 	}
@@ -44,9 +63,29 @@ func (c CurrencyCode) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + code + `"`), nil
 }
 
-func (c *CurrencyCode) UnmarshalText(b []byte) error { return c.UnmarshalJSON(b) }
+func (c *CurrencyCode) UnmarshalText(b []byte) error {
+	if len(b) == 0 {
+		return ErrUnmarshalJSON
+	}
 
-func (c CurrencyCode) MarshalText() ([]byte, error) { return c.MarshalJSON() }
+	code, ok := stringToCurrencyCode[string(b)]
+	if !ok {
+		return ErrUnmarshalJSON
+	}
+
+	*c = code
+
+	return nil
+}
+
+func (c CurrencyCode) MarshalText() ([]byte, error) {
+	code := c.String()
+	if code == "" {
+		return nil, ErrMarshalJSON
+	}
+
+	return []byte(code), nil
+}
 
 // CurrencyCodeDetails represents detailed information related to the currency code.
 type CurrencyCodeDetails struct {
@@ -57,10 +96,10 @@ type CurrencyCodeDetails struct {
 	Decimals int    `json:"decimals"`
 }
 
-// StringToCurrencyCode takes string representation of an ISO currency
+// StringToCurrencyCode takes string representation of an ISO 4217 currency
 // code and returns a CurrencyCode.
 func StringToCurrencyCode(code string) (CurrencyCode, error) {
-	if len(code) > 3 {
+	if len(code) != 3 {
 		return 0, ErrInvalidStringCode
 	}
 
@@ -72,19 +111,73 @@ func StringToCurrencyCode(code string) (CurrencyCode, error) {
 	return c, nil
 }
 
-// ListCurrencyCodes returns a list of CurrencyCode.
-func ListCurrencyCodes() []CurrencyCode {
-	codes := make([]CurrencyCode, 0, len(stringToCurrencyCode))
-
-	for _, c := range stringToCurrencyCode {
-		codes = append(codes, c)
+// MustStringToCurrencyCode is like StringToCurrencyCode but panics if the code
+// is invalid. It is intended for use with package level variable
+// initialisation or in tests where the input is known to be valid.
+func MustStringToCurrencyCode(code string) CurrencyCode {
+	c, err := StringToCurrencyCode(code)
+	if err != nil {
+		panic(err)
 	}
 
-	sort.Slice(codes, func(i, j int) bool {
-		return codes[i].String() < codes[j].String()
-	})
+	return c
+}
+
+// CurrencyCodeFromNumber takes an ISO 4217 numeric string representation of a
+// currency code (e.g. "840" for USD) and returns the corresponding
+// CurrencyCode.
+func CurrencyCodeFromNumber(number string) (CurrencyCode, error) {
+	c, ok := numberToCurrencyCode[number]
+	if !ok {
+		return 0, ErrInvalidStringCode
+	}
+
+	return c, nil
+}
+
+// ListCurrencyCodes returns a list of all CurrencyCode values sorted by their
+// alphabetic code. The returned slice is a fresh copy and may be modified
+// freely by the caller.
+func ListCurrencyCodes() []CurrencyCode {
+	codes := make([]CurrencyCode, len(sortedCurrencyCodes))
+	copy(codes, sortedCurrencyCodes)
 
 	return codes
+}
+
+// ListCurrencies returns the CurrencyCodeDetails for every known currency
+// sorted by alphabetic code. The returned slice is a fresh copy.
+func ListCurrencies() []CurrencyCodeDetails {
+	details := make([]CurrencyCodeDetails, len(sortedCurrencyCodes))
+	for i, c := range sortedCurrencyCodes {
+		details[i] = currencyDetailsByCode[c]
+	}
+
+	return details
+}
+
+// currencyDetailsByCode provides O(1) lookup of CurrencyCodeDetails by code.
+// Because CurrencyCode is a byte, every possible value is a valid index, so no
+// bounds checks or map hashing are required on the hot path.
+var currencyDetailsByCode [256]CurrencyCodeDetails
+
+// numberToCurrencyCode is a reverse lookup index built once at init time from
+// the canonical currencyCodesDetails map.
+var (
+	numberToCurrencyCode = make(map[string]CurrencyCode, len(currencyCodesDetails))
+	sortedCurrencyCodes  = make([]CurrencyCode, 0, len(currencyCodesDetails))
+)
+
+func init() {
+	for code, d := range currencyCodesDetails {
+		currencyDetailsByCode[code] = d
+		numberToCurrencyCode[d.Number] = code
+		sortedCurrencyCodes = append(sortedCurrencyCodes, code)
+	}
+
+	sort.Slice(sortedCurrencyCodes, func(i, j int) bool {
+		return sortedCurrencyCodes[i].String() < sortedCurrencyCodes[j].String()
+	})
 }
 
 const (

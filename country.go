@@ -9,26 +9,41 @@ import (
 type CountryCode byte
 
 // String returns an Alpha2 string representation of the code.
-func (c CountryCode) String() string { return countryCodesDetails[c].Alpha2 }
+func (c CountryCode) String() string { return countryDetailsByCode[c].Alpha2 }
 
 // Alpha3 returns an Alpha3 string representation of the code.
-func (c CountryCode) Alpha3() string { return countryCodesDetails[c].Alpha3 }
+func (c CountryCode) Alpha3() string { return countryDetailsByCode[c].Alpha3 }
 
 // Name returns a country name related to CountryCode.
-func (c CountryCode) Name() string { return countryCodesDetails[c].Name }
+func (c CountryCode) Name() string { return countryDetailsByCode[c].Name }
 
 // Number returns a country number related to the CountryCode.
-func (c CountryCode) Number() string { return countryCodesDetails[c].Number }
+func (c CountryCode) Number() string { return countryDetailsByCode[c].Number }
 
 // Flag returns an emoji flag for the country code.
-func (c CountryCode) Flag() string { return countryCodesDetails[c].Flag }
+func (c CountryCode) Flag() string { return countryDetailsByCode[c].Flag }
+
+// Details returns the full CountryCodeDetails associated with the code.
+// For an invalid code the zero value is returned.
+func (c CountryCode) Details() CountryCodeDetails { return countryDetailsByCode[c] }
+
+// IsValid reports whether the code refers to a known ISO 3166-1 country.
+func (c CountryCode) IsValid() bool { return countryDetailsByCode[c].Alpha2 != "" }
 
 func (c *CountryCode) UnmarshalJSON(b []byte) error {
 	if len(b) == 0 {
 		return ErrUnmarshalJSON
 	}
 
-	code, ok := stringToCountryCode[string(b)]
+	// Strip the surrounding quotes of a JSON string so that the value
+	// produced by MarshalJSON can be unmarshalled back (round-trip),
+	// while still accepting a bare, unquoted code.
+	s := string(b)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+
+	code, ok := stringToCountryCode[s]
 	if !ok {
 		return ErrUnmarshalJSON
 	}
@@ -47,9 +62,29 @@ func (c CountryCode) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + code + `"`), nil
 }
 
-func (c *CountryCode) UnmarshalText(b []byte) error { return c.UnmarshalJSON(b) }
+func (c *CountryCode) UnmarshalText(b []byte) error {
+	if len(b) == 0 {
+		return ErrUnmarshalJSON
+	}
 
-func (c CountryCode) MarshalText() ([]byte, error) { return c.MarshalJSON() }
+	code, ok := stringToCountryCode[string(b)]
+	if !ok {
+		return ErrUnmarshalJSON
+	}
+
+	*c = code
+
+	return nil
+}
+
+func (c CountryCode) MarshalText() ([]byte, error) {
+	code := c.String()
+	if code == "" {
+		return nil, ErrMarshalJSON
+	}
+
+	return []byte(code), nil
+}
 
 // CountryCodeDetails represents detailed information related to country code.
 type CountryCodeDetails struct {
@@ -63,7 +98,7 @@ type CountryCodeDetails struct {
 // StringToCountryCode takes string representation of ISO 3166-1 Alpha2 country
 // code and returns a CountryCode.
 func StringToCountryCode(code string) (CountryCode, error) {
-	if len(code) > 2 {
+	if len(code) != 2 {
 		return 0, ErrInvalidStringCode
 	}
 
@@ -75,19 +110,90 @@ func StringToCountryCode(code string) (CountryCode, error) {
 	return c, nil
 }
 
-// ListCountryCodes returns a list of CountryCode.
-func ListCountryCodes() []CountryCode {
-	codes := make([]CountryCode, 0, len(stringToCountryCode))
-
-	for _, c := range stringToCountryCode {
-		codes = append(codes, c)
+// MustStringToCountryCode is like StringToCountryCode but panics if the code
+// is invalid. It is intended for use with package level variable
+// initialisation or in tests where the input is known to be valid.
+func MustStringToCountryCode(code string) CountryCode {
+	c, err := StringToCountryCode(code)
+	if err != nil {
+		panic(err)
 	}
 
-	sort.Slice(codes, func(i, j int) bool {
-		return codes[i].String() < codes[j].String()
-	})
+	return c
+}
+
+// CountryCodeFromAlpha3 takes an ISO 3166-1 Alpha3 string representation of a
+// country code and returns the corresponding CountryCode.
+func CountryCodeFromAlpha3(code string) (CountryCode, error) {
+	if len(code) != 3 {
+		return 0, ErrInvalidStringCode
+	}
+
+	c, ok := alpha3ToCountryCode[strings.ToUpper(code)]
+	if !ok {
+		return 0, ErrInvalidStringCode
+	}
+
+	return c, nil
+}
+
+// CountryCodeFromNumber takes an ISO 3166-1 numeric string representation of a
+// country code (e.g. "840" for the United States) and returns the
+// corresponding CountryCode.
+func CountryCodeFromNumber(number string) (CountryCode, error) {
+	c, ok := numberToCountryCode[number]
+	if !ok {
+		return 0, ErrInvalidStringCode
+	}
+
+	return c, nil
+}
+
+// ListCountryCodes returns a list of all CountryCode values sorted by their
+// Alpha2 representation. The returned slice is a fresh copy and may be
+// modified freely by the caller.
+func ListCountryCodes() []CountryCode {
+	codes := make([]CountryCode, len(sortedCountryCodes))
+	copy(codes, sortedCountryCodes)
 
 	return codes
+}
+
+// ListCountries returns the CountryCodeDetails for every known country sorted
+// by Alpha2 code. The returned slice is a fresh copy.
+func ListCountries() []CountryCodeDetails {
+	details := make([]CountryCodeDetails, len(sortedCountryCodes))
+	for i, c := range sortedCountryCodes {
+		details[i] = countryDetailsByCode[c]
+	}
+
+	return details
+}
+
+// countryDetailsByCode provides O(1) lookup of CountryCodeDetails by code.
+// Because CountryCode is a byte, every possible value is a valid index, so no
+// bounds checks or map hashing are required on the hot path.
+var countryDetailsByCode [256]CountryCodeDetails
+
+// alpha3ToCountryCode and numberToCountryCode are reverse lookup indexes built
+// once at init time from the canonical countryCodesDetails map.
+var (
+	alpha3ToCountryCode = make(map[string]CountryCode, len(countryCodesDetails))
+	numberToCountryCode = make(map[string]CountryCode, len(countryCodesDetails))
+	sortedCountryCodes  = make([]CountryCode, 0, len(countryCodesDetails))
+)
+
+func init() {
+	for code, d := range countryCodesDetails {
+		countryDetailsByCode[code] = d
+		alpha3ToCountryCode[d.Alpha3] = code
+		numberToCountryCode[d.Number] = code
+		sortedCountryCodes = append(sortedCountryCodes, code)
+	}
+
+	sort.Slice(sortedCountryCodes, func(i, j int) bool {
+		return sortedCountryCodes[i].String() < sortedCountryCodes[j].String()
+	})
 }
 
 // Enumeration of ISO 3166-1 country codes.
