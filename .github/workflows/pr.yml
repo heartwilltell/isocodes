@@ -43,7 +43,7 @@ jobs:
         run: go test -race -cover ./... -covermode=atomic -coverprofile coverage.out
 
       - name: Upload coverage file
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.out
         env:
